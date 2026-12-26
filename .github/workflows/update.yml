@@ -1,0 +1,206 @@
+# Keeps the formulas in step with the latest FFFmpeg release, and tests them.
+#
+# The formulas are release assets of dogukanerguner/fffmpeg (fffmpeg.rb: prebuilt
+# binaries; fffmpeg-source.rb: source build). This workflow downloads them, installs and
+# tests them on macOS and Linux, and only then commits them. It needs no secret: it
+# reads a public release and writes to this repository with its own GITHUB_TOKEN.
+#
+# Note: GitHub disables scheduled workflows of a repository without activity for 60
+# days; re-enable it under Actions, or run it by hand after a release:
+#   gh workflow run update.yml --repo dogukanerguner/homebrew-fffmpeg
+name: Update and test the formulas
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "FFFmpeg release to take the formulas from (empty = the latest release)"
+        required: false
+        default: ""
+      source:
+        description: "Also build fffmpeg-source even when it did not change"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ["Formula/**", ".github/workflows/update.yml"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: dogukanerguner/fffmpeg
+  GH_TOKEN: ${{ github.token }}
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fetch:
+    name: fetch the formulas of the release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.fetch.outputs.tag }}
+      changed: ${{ steps.fetch.outputs.changed }}
+      source_changed: ${{ steps.fetch.outputs.source_changed }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: fetch
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          tag=$INPUT_TAG
+          [ -n "$tag" ] || tag=$(gh release view --repo "$UPSTREAM" --json tagName -q .tagName)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          assets=$(gh release view "$tag" --repo "$UPSTREAM" --json assets -q '.assets[].name')
+          # Releases up to v0.1.1 carry a single source formula under the name
+          # fffmpeg.rb; the pair (fffmpeg.rb = binaries, fffmpeg-source.rb) came later.
+          if grep -qx 'fffmpeg-source.rb' <<< "$assets"; then
+            mkdir new
+            gh release download "$tag" --repo "$UPSTREAM" --dir new --pattern fffmpeg.rb --pattern fffmpeg-source.rb
+            for f in fffmpeg.rb fffmpeg-source.rb; do
+              ruby -c "new/$f"
+              grep -q "$UPSTREAM" "new/$f"
+            done
+            grep -q '^class Fffmpeg < Formula' new/fffmpeg.rb
+            grep -q '^class FffmpegSource < Formula' new/fffmpeg-source.rb
+            cp new/*.rb Formula/
+          else
+            echo "::notice::release $tag has no fffmpeg-source.rb: the formulas in this repository are kept"
+          fi
+          git status --short
+          changed=false
+          source_changed=false
+          git diff --quiet -- Formula || changed=true
+          git diff --quiet -- Formula/fffmpeg-source.rb || source_changed=true
+          # A push or pull request tests what it changed.
+          if [ "$GITHUB_EVENT_NAME" = push ] || [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            source_changed=true
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "source_changed=$source_changed" >> "$GITHUB_OUTPUT"
+          git diff -- Formula
+      - uses: actions/upload-artifact@v4
+        with:
+          name: formulas
+          path: Formula
+          if-no-files-found: error
+
+  binary:
+    name: fffmpeg (${{ matrix.os }})
+    needs: fetch
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: formulas
+          path: Formula
+      - name: Set up Homebrew (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if [ ! -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            NONINTERACTIVE=1 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+          fi
+          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - name: Tap this checkout
+        run: |
+          brew --version
+          taps="$(brew --repository)/Library/Taps/dogukanerguner"
+          mkdir -p "$taps"
+          ln -s "$PWD" "$taps/homebrew-fffmpeg"
+          brew tap
+      - name: brew style
+        if: matrix.os == 'macos-latest'
+        run: brew style dogukanerguner/fffmpeg
+      - name: brew install
+        run: |
+          time brew install dogukanerguner/fffmpeg/fffmpeg
+          fffmpeg -version
+          fffprobe -version
+      - name: brew test
+        run: brew test dogukanerguner/fffmpeg/fffmpeg
+      - name: brew audit (reported, not required)
+        if: matrix.os == 'macos-latest'
+        continue-on-error: true
+        run: brew audit --strict dogukanerguner/fffmpeg/fffmpeg
+      - name: brew uninstall
+        run: |
+          brew uninstall fffmpeg
+          ! command -v fffmpeg
+
+  source:
+    name: fffmpeg-source (macos-latest, built from source)
+    needs: fetch
+    if: needs.fetch.outputs.source_changed == 'true' || github.event.inputs.source == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: formulas
+          path: Formula
+      - name: Tap this checkout
+        run: |
+          taps="$(brew --repository)/Library/Taps/dogukanerguner"
+          mkdir -p "$taps"
+          ln -s "$PWD" "$taps/homebrew-fffmpeg"
+      - name: brew install (builds from source)
+        run: |
+          time brew install --verbose dogukanerguner/fffmpeg/fffmpeg-source
+          fffmpeg -version
+          encoders=$(fffmpeg -hide_banner -encoders)
+          grep -E 'libsvtav1|libopenh264|librav1e' <<< "$encoders"
+          grep -q ' libsvtav1 ' <<< "$encoders"
+          if grep -q ' libx264 ' <<< "$encoders"; then
+            echo "::error::libx264 (GPL) is linked into the source build"; exit 1
+          fi
+      - name: brew test
+        run: brew test dogukanerguner/fffmpeg/fffmpeg-source
+      - name: brew audit (reported, not required)
+        continue-on-error: true
+        run: brew audit --strict dogukanerguner/fffmpeg/fffmpeg-source
+
+  publish:
+    name: commit the formulas
+    needs: [fetch, binary, source]
+    # `source` is skipped when the source formula did not change.
+    if: >-
+      always() && needs.fetch.outputs.changed == 'true' && needs.binary.result == 'success'
+      && (needs.source.result == 'success' || needs.source.result == 'skipped')
+      && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: formulas
+          path: Formula
+      - env:
+          TAG: ${{ needs.fetch.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula
+          git commit -m "fffmpeg ${TAG#v}"
+          git push
