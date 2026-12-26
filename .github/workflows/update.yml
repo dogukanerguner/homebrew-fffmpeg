@@ -169,7 +169,7 @@ jobs:
           encoders=$(fffmpeg -hide_banner -encoders)
           grep -E 'libsvtav1|libopenh264|librav1e' <<< "$encoders"
           grep -q ' libsvtav1 ' <<< "$encoders"
-          if grep -q ' libx264 ' <<< "$encoders"; then
+          if grep -v 'accepted name, served by' <<< "$encoders" | grep -q ' libx264 '; then
             echo "::error::libx264 (GPL) is linked into the source build"; exit 1
           fi
       - name: brew test
