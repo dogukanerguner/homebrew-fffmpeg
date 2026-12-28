@@ -23,6 +23,10 @@ on:
         description: "Also build fffmpeg-source even when it did not change"
         type: boolean
         default: false
+      macos:
+        description: "Also test on macOS (GitHub's macOS runners are often not to be had; such a run ends red)"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: ["Formula/**", ".github/workflows/update.yml"]
@@ -105,7 +109,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel, ubuntu-latest, ubuntu-24.04-arm]
+        # macOS only when asked for (input `macos`): a job that no macOS runner takes is cancelled, the run
+        # counts as failed and the formulas of a release would not be committed.
+        os: ${{ fromJSON(github.event.inputs.macos == 'true' && '["macos-latest","macos-15-intel","ubuntu-latest","ubuntu-24.04-arm"]' || '["ubuntu-latest","ubuntu-24.04-arm"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -148,7 +154,8 @@ jobs:
   source:
     name: fffmpeg-source (macos-latest, built from source)
     needs: fetch
-    if: needs.fetch.outputs.source_changed == 'true' || github.event.inputs.source == 'true'
+    # only when asked for: it needs a macOS runner (see above)
+    if: github.event.inputs.source == 'true'
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
