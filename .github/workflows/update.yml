@@ -5,14 +5,11 @@
 # tests them on macOS and Linux, and only then commits them. It needs no secret: it
 # reads a public release and writes to this repository with its own GITHUB_TOKEN.
 #
-# Note: GitHub disables scheduled workflows of a repository without activity for 60
-# days; re-enable it under Actions, or run it by hand after a release:
+# It has no schedule: run it by hand after a release:
 #   gh workflow run update.yml --repo dogukanerguner/homebrew-fffmpeg
 name: Update and test the formulas
 
 on:
-  schedule:
-    - cron: "17 */6 * * *"
   workflow_dispatch:
     inputs:
       tag:
